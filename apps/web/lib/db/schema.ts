@@ -137,12 +137,39 @@ export interface CommandDocument extends OwnedDocument {
   resourceIds: string[];
 }
 
+export type JobState =
+  | 'queued'
+  | 'running'
+  | 'cancel_requested'
+  | 'cancelled'
+  | 'succeeded'
+  | 'needs_input'
+  | 'failed';
+
+export type JobStage =
+  | 'queued'
+  | 'planning'
+  | 'speech'
+  | 'compile'
+  | 'render'
+  | 'validate'
+  | 'finalize'
+  | 'cleanup';
+
 export interface JobDocument extends ProjectOwnedDocument {
   type: string;
-  state: string;
-  stage: string;
+  state: JobState;
+  stage: JobStage;
   revision: number;
   attempt: number;
+  /** True while the job holds the project's active pipeline slot. */
+  activeSlot?: true;
+  /** Frozen snapshot of job input (storyboardId, hashes, sceneIds, config). */
+  inputSnapshot?: Record<string, unknown>;
+  inputHash?: string;
+  executionAttempt?: number;
+  cancellationRequestedAt?: Date;
+  deadlineAt?: Date;
   progress: {
     completedScenes: number | null;
     totalScenes: number | null;
@@ -153,6 +180,56 @@ export interface JobDocument extends ProjectOwnedDocument {
   inputRequest: Record<string, unknown> | null;
   actions: { cancel: boolean; retry: boolean; regenerate: boolean };
   finishedAt: Date | null;
+}
+
+export type JobStageFsmState =
+  | 'pending'
+  | 'leased'
+  | 'request_started'
+  | 'outcome_unknown'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled';
+
+export interface JobStageDocument extends ProjectOwnedDocument {
+  jobId: string;
+  stageKey: string;
+  state: JobStageFsmState;
+  fingerprint: string;
+  currentAttemptId?: string;
+  fence: number;
+  artifactIds: string[];
+  error?: Record<string, unknown>;
+}
+
+export interface StageAttemptDocument extends ProjectOwnedDocument {
+  jobId: string;
+  stageId: string;
+  attemptNumber: number;
+  fence: number;
+  fingerprint: string;
+  state: 'started' | 'request_started' | 'succeeded' | 'failed' | 'outcome_unknown' | 'cancelled';
+  providerRequestId?: string;
+  outputKeys: string[];
+  artifactIds: string[];
+  startedAt: Date;
+  finishedAt?: Date;
+  error?: Record<string, unknown>;
+}
+
+export interface OutboxDocument extends BaseDocument {
+  ownerId?: string;
+  projectId?: string;
+  eventId: string;
+  aggregateId: string;
+  eventType: string;
+  payloadIds: Record<string, string>;
+  state: 'pending' | 'leased' | 'sent' | 'dead';
+  attempts: number;
+  availableAt: Date;
+  lease?: { holder: string; until: Date; fence: number };
+  sentAt?: Date;
+  lastError?: Record<string, unknown>;
 }
 
 export interface VideoDocument extends ProjectOwnedDocument {

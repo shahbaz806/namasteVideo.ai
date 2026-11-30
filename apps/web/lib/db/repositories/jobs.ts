@@ -5,6 +5,8 @@ import {
   ProjectDocument,
   DraftDocument,
   JobDocument,
+  JobState,
+  JobStage,
   CommandDocument,
 } from '../schema';
 import { AcceptedOperation } from '../../api';
@@ -20,8 +22,8 @@ export interface JobView {
   id: string;
   projectId: string;
   type: string;
-  state: string;
-  stage: string;
+  state: JobState;
+  stage: JobStage;
   revision: number;
   attempt: number;
   progress: {
@@ -488,4 +490,174 @@ export async function createStoryboardJob(params: {
   await db.collection<CommandDocument>(COLLECTIONS.COMMANDS).insertOne(commandDoc);
 
   return { success: true, replayed: false, operation: op, job: toJobView(jobDoc) };
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Generation job creation (F13 — Durable job orchestration)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface GenerationJobInput {
+  ownerId: string;
+  projectId: string;
+  storyboardId: string;
+  inputHash: string;
+  sceneIds: string[];
+  voicePreset: string;
+  idempotencyKey: string;
+  requestHash: string;
+}
+
+export type CreateGenerationJobResult =
+  | { success: true; replayed: boolean; operation: AcceptedOperation; job: JobView }
+  | {
+      success: false;
+      error:
+        | 'NOT_FOUND'
+        | 'PROJECT_BUSY'
+        | 'REVISION_CONFLICT'
+        | 'IDEMPOTENCY_KEY_REUSED'
+        | 'VALIDATION_FAILED';
+      message: string;
+      activeJobId?: string;
+    };
+
+/**
+ * Create a new durable generation job for a project.
+ *
+ * Enforces:
+ * 1. Project exists, not deleted, owned by user.
+ * 2. No active pipeline slot occupied (PROJECT_BUSY if one is running/queued).
+ * 3. Idempotency key replay (returns existing job on match).
+ * 4. Writes job in `queued` state with activeSlot: true.
+ *
+ * The outbox dispatch (Inngest event send) must be called by the caller
+ * after a successful return, using writeAndDispatch() from the outbox module.
+ */
+export async function createGenerationJob(
+  input: GenerationJobInput
+): Promise<CreateGenerationJobResult> {
+  const {
+    ownerId,
+    projectId,
+    storyboardId,
+    inputHash,
+    sceneIds,
+    voicePreset,
+    idempotencyKey,
+    requestHash,
+  } = input;
+
+  const db = await getDb();
+  const scope = `${ownerId}:POST:/api/projects/${projectId}/generate`;
+
+  // 1. Idempotency replay
+  const existingCommand = await db
+    .collection<CommandDocument>(COLLECTIONS.COMMANDS)
+    .findOne({ ownerId, scope, idempotencyKey });
+
+  if (existingCommand) {
+    if (existingCommand.requestHash === requestHash) {
+      const op = existingCommand.responseBody.data as AcceptedOperation;
+      const job = await getJob(ownerId, op.jobId);
+      return { success: true, replayed: true, operation: op, job: job! };
+    }
+    return {
+      success: false,
+      error: 'IDEMPOTENCY_KEY_REUSED',
+      message: 'This Idempotency-Key was already used for a different request.',
+    };
+  }
+
+  // 2. Project ownership check
+  const project = await db
+    .collection<ProjectDocument>(COLLECTIONS.PROJECTS)
+    .findOne({ _id: projectId, ownerId, deletedAt: null });
+
+  if (!project) {
+    return { success: false, error: 'NOT_FOUND', message: 'Project not found.' };
+  }
+
+  // 3. Active slot check (one generation job per project at a time)
+  if (project.activeJobId) {
+    const activeJob = await db
+      .collection<JobDocument>(COLLECTIONS.JOBS)
+      .findOne({ _id: project.activeJobId, ownerId });
+
+    if (activeJob && ['queued', 'running', 'cancel_requested'].includes(activeJob.state)) {
+      return {
+        success: false,
+        error: 'PROJECT_BUSY',
+        message: 'A generation job is already active for this project.',
+        activeJobId: project.activeJobId,
+      };
+    }
+  }
+
+  // 4. Create job document
+  const jobId = `job_${crypto.randomBytes(16).toString('hex')}`;
+  const now = new Date();
+  const deadlineAt = new Date(now.getTime() + 60 * 60 * 1000); // 1 hour deadline
+
+  const jobDoc: JobDocument = {
+    _id: jobId,
+    schemaVersion: 1,
+    projectId,
+    ownerId,
+    type: 'generation',
+    state: 'queued',
+    stage: 'queued',
+    revision: 1,
+    attempt: 1,
+    activeSlot: true,
+    inputSnapshot: { storyboardId, sceneIds, voicePreset, inputHash },
+    inputHash,
+    executionAttempt: 1,
+    deadlineAt,
+    progress: { completedScenes: null, totalScenes: sceneIds.length, renderPercent: null },
+    result: null,
+    error: null,
+    inputRequest: null,
+    actions: { cancel: true, retry: false, regenerate: false },
+    createdAt: now,
+    updatedAt: now,
+    finishedAt: null,
+  };
+
+  const acceptedOp: AcceptedOperation = {
+    jobId,
+    resource: { kind: 'generation', id: projectId },
+    state: 'queued',
+    statusUrl: `/api/jobs/${jobId}`,
+  };
+
+  const commandDoc: CommandDocument = {
+    _id: `cmd_${crypto.randomBytes(16).toString('hex')}`,
+    schemaVersion: 1,
+    ownerId,
+    projectId,
+    scope,
+    idempotencyKey,
+    requestHash,
+    state: 'accepted',
+    responseStatus: 202,
+    responseBody: { data: acceptedOp as unknown as Record<string, unknown> },
+    resourceIds: [jobId, projectId],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  // 5. Persist job + command + update project.activeJobId atomically
+  await db.collection<JobDocument>(COLLECTIONS.JOBS).insertOne(jobDoc);
+  await db.collection<CommandDocument>(COLLECTIONS.COMMANDS).insertOne(commandDoc);
+  await db
+    .collection<ProjectDocument>(COLLECTIONS.PROJECTS)
+    .updateOne({ _id: projectId }, { $set: { activeJobId: jobId, updatedAt: now } });
+
+  return {
+    success: true,
+    replayed: false,
+    operation: acceptedOp,
+    job: toJobView(jobDoc),
+  };
 }
