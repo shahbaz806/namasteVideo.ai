@@ -232,3 +232,14 @@ export function hashRequestBody(body: unknown): string {
   const json = JSON.stringify(body ?? null);
   return crypto.createHash('sha256').update(json).digest('hex');
 }
+
+/**
+ * Parse and validate the Idempotency-Key from a request.
+ * Alias for validateIdempotencyKey that accepts a NextRequest directly.
+ */
+export function parseIdempotencyKey(
+  req: import('next/server').NextRequest
+): { valid: boolean; key?: string; error?: string } {
+  const header = req.headers.get('Idempotency-Key');
+  return validateIdempotencyKey(header);
+}

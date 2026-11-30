@@ -1,12 +1,12 @@
 # Project Status — NamasteVideo.ai
 
-Last updated: November 21, 2026 (Asia/Kolkata).
+Last updated: November 30, 2026 (Asia/Kolkata).
 
 This is the source of truth for development progress. Specifications describe intent; a feature is complete here only when its implementation and verification are recorded. Design approval is not evidence of working functionality.
 
 ## Current checkpoint
 
-**F12 — Private R2 asset adapter and media access: Done.** Private R2 object key generation and validation with path traversal rejection, memory/S3 storage adapter abstraction (`apps/web/lib/storage/r2.ts`), asset repository with staging-to-ready lifecycle (`apps/web/lib/db/repositories/assets.ts`), media access grant generation with 256-bit bearer tokens and SHA-256 hash storage (`apps/web/lib/storage/mediaGrants.ts`), V06 asset access authorization API (`/api/assets/:id/access`), and media streaming gateway route (`/api/media/:grantToken`) supporting byte-range requests (200/206/416), secure headers, tombstone revocation, and 7 automated tests verified. QA verified: full suite 79 tests 0 failures. Next feature: F13, Durable generation job orchestration.
+**F13 — Durable generation job orchestration: Done.** Inngest v4 client and `video/generation.requested` durable workflow (`apps/web/lib/inngest/client.ts`, `apps/web/lib/inngest/functions/videoGeneration.ts`), signed `/api/inngest` serve route, MongoDB outbox dispatcher (`apps/web/lib/outbox/dispatcher.ts`), active-slot single-job enforcement (`createGenerationJob` in `apps/web/lib/db/repositories/jobs.ts`), G03 job cancellation (`POST /api/jobs/:id/cancel`), G04 job retry (`POST /api/jobs/:id/retry`), typed `JobDocument`/`JobStageDocument`/`StageAttemptDocument`/`OutboxDocument` contracts, and 13 automated tests verified. Full suite: 92 tests, 7 suites, 0 failures; root/web typechecks and production build passed. Next feature: F14, Hosted rendering integration.
 
 No hosted rendering, Instagram integration, or video synthesis UI exists yet. The local video pipeline predates the application and remains separately usable.
 
@@ -38,7 +38,7 @@ Repository contributors follow this workflow through AGENTS.md. No external auto
 | F10 | Video Rendering & Export (Narration via ElevenLabs) | Done | Render button, ElevenLabs narration, Remotion video with audio, Vercel Blob storage, job stage tracking |
 | F11 | Conversational storyboard revisions and approval | Done | Changed scenes, restore, stale-result handling, immutable approved version |
 | F12 | Private R2 asset adapter and media access | Done | Private upload/read, owner-authorized access, expiry and missing-asset behavior — evidence below |
-| F13 | Durable generation job orchestration | Planned | Inngest integration, one active job, deduplication, progress and cancellation |
+| F13 | Durable generation job orchestration | Done | Inngest integration, one active job, deduplication, progress and cancellation — evidence below |
 | F14 | Hosted rendering integration | Planned | Approved storyboard to validated MP4; resource/runtime benchmark; previous version retained |
 | F15 | Video review, approval and download UI | Planned | Actual media playback, version selection, exact-version approval and export |
 | F16 | Caption and video revision flow | Planned | Caption edits rerender; spoken changes return to storyboard; preserved previous output |
@@ -407,6 +407,39 @@ Verified November 28, 2026:
 - Hosted rendering integration deferred to F14.
 - Video review, approval, and download UI deferred to F15.
 
+## F13 — implementation record
+
+Scope: Durable generation job orchestration using Inngest v4, MongoDB active-slot concurrency control, outbox dispatch, stage leasing/fencing contracts, cancellation (`G03`), retry (`G04`), and automated unit tests.
+
+- `apps/web/lib/inngest/client.ts`: Shared Inngest client (`namaste-video-ai`) and narrow event payload types (`video/generation.requested`, `video/generation.cancel`, `job/outbox.dispatch`).
+- `apps/web/lib/inngest/functions/videoGeneration.ts`: Durable `video-generation` Inngest v4 workflow coordinating deterministic stages (`plan`, `speech:<sceneId>`, `compile`, `render`, `validate`, `finalize`), cancellation polling before each stage, stage fence increments, per-scene progress updates, and completion cleanup (`activeSlot` unset).
+- `apps/web/app/api/inngest/route.ts`: Signed Next.js App Router Inngest serve handler (`GET`, `POST`, `PUT`).
+- `apps/web/lib/db/schema.ts`: Typed `JobState`, `JobStage`, `JobDocument` (`activeSlot`, `inputSnapshot`, `inputHash`, `executionAttempt`, `deadlineAt`), `JobStageDocument`, `StageAttemptDocument`, and `OutboxDocument` contracts.
+- `apps/web/lib/outbox/dispatcher.ts`: MongoDB outbox persistence and atomic lease-based dispatcher (`writeOutboxEvent`, `dispatchOutboxEvent`, `writeAndDispatch`) with retry backoff and dead-letter handling after 5 attempts.
+- `apps/web/lib/db/repositories/jobs.ts`: Added `createGenerationJob` enforcing idempotency replay/conflict, project ownership, and single active job slot (`PROJECT_BUSY`).
+- `apps/web/lib/api/index.ts`: Added `parseIdempotencyKey` helper for NextRequest headers.
+- `apps/web/app/api/jobs/[id]/cancel/route.ts`: G03 `POST /api/jobs/:id/cancel` with idempotency receipt, CAS `expectedRevision` guard, cleanup-job rejection, immediate `queued -> cancelled` transition, and `running -> cancel_requested` signaling.
+- `apps/web/app/api/jobs/[id]/retry/route.ts`: G04 `POST /api/jobs/:id/retry` with idempotency receipt, CAS `expectedRevision` guard, `outcome_unknown` repeat acknowledgment (`REPEAT_ACK_REQUIRED`), active-slot check (`PROJECT_BUSY`), `executionAttempt` increment, and outbox re-dispatch.
+- `tests/job-orchestration.test.ts`: 13 automated tests covering schema contracts, `toJobView` mapping, `parseIdempotencyKey` validation, single active job slot enforcement, deterministic stage ordering, and cancellation state transitions.
+
+### Verification
+
+Verified November 30, 2026:
+
+| Check | Command or evidence | Result |
+| --- | --- | --- |
+| Runtime | Node v24.13.0, npm 11.6.2 | Passed |
+| Root typecheck | `npm.cmd run typecheck` | Passed (exit 0) |
+| Web typecheck | `npm.cmd run typecheck:web` | Passed (exit 0, route types generated) |
+| Full regression suite | `npm.cmd test` | **92 tests, 7 suites, 0 failures** (exit 0; includes 13/13 F13 tests) |
+| Web production build | `npm.cmd run build` | Passed (exit 0; `/api/inngest`, `/api/jobs/[id]/cancel`, `/api/jobs/[id]/retry` generated) |
+
+### Remaining limitations
+
+- Hosted provider execution (ElevenLabs speech + Vercel Sandbox / Remotion rendering inside stages) is deferred to F14.
+- Periodic outbox reconciliation cron/scanner for crashed dispatches is deferred to F14.
+- Video review, approval, and download UI deferred to F15.
+
 ## Earlier evidence
 
 The local pipeline history is retained in PROTOTYPE_STATUS.md. It records three generated videos, Gemini/ElevenLabs integrations, timing checks, and renderer recovery tests. Those historical results are not evidence that a hosted pipeline or dashboard works. Existing design artifacts remain in design/SCREEN_REVIEW_INDEX.md; the founder approved proceeding with implementation on October 1, 2026, with background colors normalized to the Cinema tokens.
@@ -415,6 +448,7 @@ The local pipeline history is retained in PROTOTYPE_STATUS.md. It records three 
 
 | Date | Feature | Change | Verification |
 | --- | --- | --- | --- |
+| 2026-11-30 | F13 | Implemented Inngest v4 client & video generation workflow, `/api/inngest` serve handler, outbox dispatcher, `createGenerationJob`, G03 `/api/jobs/[id]/cancel`, G04 `/api/jobs/[id]/retry`, typed job/stage/outbox schemas, and 13 tests | Root/web typecheck passed, production build passed, full suite 92 tests 0 failures |
 | 2026-11-28 | F12 | Implemented private R2 storage adapter, object key validator, asset repository, revocable media grant service, V06 asset access API, and byte-range streaming media gateway | Root/web typecheck passed, production build passed, full suite 79 tests 0 failures |
 | 2026-11-28 | F10, F11 | QA verification complete — F09/F10/F11 render API and revision tests all pass; full suite 72 tests 0 failures; fixed renderWorker.ts prototype typecheck collision | npm.cmd test 72/72 pass |
 | 2026-11-22 | F11 | Fixed BSONVersionError in renderJob repository by migrating from Mongoose Types to native MongoDB ObjectId; added live dev-mode render progression and in-browser Cinema video player modal in RenderButton | Typecheck passed, render endpoint verified via HTTP 202 and 200 polled completed status, video player verified |
