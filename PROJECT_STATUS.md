@@ -6,7 +6,7 @@ This is the source of truth for development progress. Specifications describe in
 
 ## Current checkpoint
 
-**F15 — Video review, approval and download UI: Done.** `V05 POST /api/videos/:id/approve` (`apps/web/app/api/videos/[id]/approve/route.ts` and `approveVideo` in `apps/web/lib/db/repositories/videos.ts`) with `VIDEO_NOT_READY`/`HASH_MISMATCH` guards and canonical `subjectHash` recording, Cinema-styled `VideoReviewWorkspace` (`apps/web/components/video/VideoReviewWorkspace.tsx`) with version selector, signed V06 preview playback, MP4 download, exact-version approval, and `/projects/[id]/video` page (`apps/web/app/projects/[id]/video/page.tsx`). Full suite: 101 tests, 9 suites, 0 failures; root/web typechecks and production build passed. Next feature: F16, Caption and video revision flow.
+**F16 — Caption and video revision flow: Done.** Caption extraction and override validation (`apps/web/lib/captions/revisions.ts`) with half-open Unicode code-point span checks, overlap rejection, and `CAPTION_MEANING_CHANGE` detection; `V03 GET /api/videos/:id/captions` & `V04 PATCH /api/videos/:id/captions` (`apps/web/app/api/videos/[id]/captions/route.ts`); `G05 POST /api/videos/:id/regenerate` (`apps/web/app/api/videos/[id]/regenerate/route.ts`) preserving previous outputs; Caption Formatting editor & Regenerate controls in `VideoReviewWorkspace` (`apps/web/components/video/VideoReviewWorkspace.tsx`) with Storyboard return link on spoken changes; and 3 integration tests (`tests/caption-revisions.test.ts`). Full suite: 104 tests, 10 suites, 0 failures; root/web typechecks and production build passed. Next feature: F17, Personal preferences UI/API.
 
 No hosted rendering, Instagram integration, or video synthesis UI exists yet. The local video pipeline predates the application and remains separately usable.
 
@@ -41,7 +41,7 @@ Repository contributors follow this workflow through AGENTS.md. No external auto
 | F13 | Durable generation job orchestration | Done | Inngest integration, one active job, deduplication, progress and cancellation — evidence below |
 | F14 | Hosted rendering integration | Done | Approved storyboard to validated MP4; resource/runtime benchmark; previous version retained — evidence below |
 | F15 | Video review, approval and download UI | Done | Actual media playback, version selection, exact-version approval and export — evidence below |
-| F16 | Caption and video revision flow | Planned | Caption edits rerender; spoken changes return to storyboard; preserved previous output |
+| F16 | Caption and video revision flow | Done | Caption edits rerender; spoken changes return to storyboard; preserved previous output — evidence below |
 | F17 | Personal preferences UI/API | Planned | Timezone and future-project voice persisted without changing existing projects |
 | F18 | Personal Instagram authorization | Planned | Official connect/callback, eligibility, reconnect/disconnect and owner isolation |
 | F19 | Reviewed Post now flow | Planned | Exact asset/account/caption; confirmed publication; duplicate/unknown-outcome protection |
@@ -500,6 +500,33 @@ Verified December 10, 2026:
 - Personal preferences UI/API deferred to F17.
 - Instagram connection and publishing deferred to F18–F20.
 
+## F16 — implementation record
+
+Scope: Caption inspection (`V03 GET /api/videos/:id/captions`), caption formatting overrides (`V04 PATCH /api/videos/:id/captions`), video regeneration (`G05 POST /api/videos/:id/regenerate`), `VideoReviewWorkspace` caption formatting editor and regenerate controls, and 3 integration tests.
+
+- `apps/web/lib/captions/revisions.ts`: `extractCaptionScenes` (applying stored overrides with deterministic `speechFingerprint` and Unicode code-point offsets) and `validateCaptionOverrides` (enforcing <=100 overrides, <=200 chars, half-open integer code-point spans `[sourceStart, sourceEnd)`, no overlaps, `speechFingerprint` verification, and `CAPTION_MEANING_CHANGE` rejection when spoken words are altered).
+- `apps/web/app/api/videos/[id]/captions/route.ts`: `V03 GET` returning scene caption spans (with `VIDEO_NOT_READY` 409 guard) and `V04 PATCH` validating `expectedRenderSpecHash` (`SOURCE_CHANGED`), `activeSlot` (`PROJECT_BUSY`), creating a child `VideoDocument` (`parentVideoId`), queueing a `caption_render` job via outbox, and preserving the previous ready/approved output.
+- `apps/web/app/api/videos/[id]/regenerate/route.ts`: `G05 POST` re-queueing a `generation` job and child `VideoDocument` from immutable approved inputs while preserving previous outputs.
+- `apps/web/components/video/VideoReviewWorkspace.tsx`: Added Caption Formatting editor (`V03`/`V04`), `Regenerate` action (`G05`), and direct "Revise in Storyboard" link when `CAPTION_MEANING_CHANGE` is returned.
+- `tests/caption-revisions.test.ts`: 3 integration tests verifying `V03` (`VIDEO_NOT_READY`, Unicode code-point spans, cross-user isolation), `V04` (`SOURCE_CHANGED`, overlapping `INVALID_SPAN`, `CAPTION_MEANING_CHANGE`, valid formatting edit preserving previous video, `PROJECT_BUSY`), and `G05` (`SOURCE_CHANGED`, child video creation).
+
+### Verification
+
+Verified December 10, 2026:
+
+| Check | Command or evidence | Result |
+| --- | --- | --- |
+| Runtime | Node v24.13.0, npm 11.6.2 | Passed |
+| Root typecheck | `npm.cmd run typecheck` | Passed (exit 0) |
+| Web typecheck | `npm.cmd run typecheck:web` | Passed (exit 0, route types generated) |
+| Full regression suite | `npm.cmd test` | **104 tests, 10 suites, 0 failures** (exit 0; includes 3/3 F16 tests) |
+| Web production build | `npm.cmd run build` | Passed (exit 0; `/api/videos/[id]/captions` and `/api/videos/[id]/regenerate` generated) |
+
+### Remaining limitations
+
+- Personal preferences UI/API deferred to F17.
+- Instagram connection and publishing deferred to F18–F20.
+
 ## Earlier evidence
 
 The local pipeline history is retained in PROTOTYPE_STATUS.md. It records three generated videos, Gemini/ElevenLabs integrations, timing checks, and renderer recovery tests. Those historical results are not evidence that a hosted pipeline or dashboard works. Existing design artifacts remain in design/SCREEN_REVIEW_INDEX.md; the founder approved proceeding with implementation on October 1, 2026, with background colors normalized to the Cinema tokens.
@@ -508,6 +535,7 @@ The local pipeline history is retained in PROTOTYPE_STATUS.md. It records three 
 
 | Date | Feature | Change | Verification |
 | --- | --- | --- | --- |
+| 2026-12-10 | F16 | Implemented `V03`/`V04` `/api/videos/[id]/captions`, `G05` `/api/videos/[id]/regenerate`, `lib/captions/revisions.ts`, `VideoReviewWorkspace` caption editor & regenerate controls, and 3 tests | Root/web typecheck passed, production build passed, full suite 104 tests 0 failures |
 | 2026-12-10 | F15 | Implemented `V05 POST /api/videos/:id/approve`, `approveVideo` repository helper, `VideoReviewWorkspace` UI with V06 playback/download and version selection, `/projects/[id]/video` page, and 3 integration tests | Root/web typecheck passed, production build passed, full suite 101 tests 0 failures |
 | 2026-12-10 | F14 | Implemented `RenderAdapter` (`LocalRenderAdapter` + `VercelSandboxRenderAdapter`), global render slot manager, `videos` repository with version retention, Inngest render/validate/finalize wiring, `reconcilePendingOutbox`, G01/V01/V02 APIs, and 6 integration tests | Root/web typecheck passed, production build passed, full suite 98 tests 0 failures |
 | 2026-11-30 | F13 | Implemented Inngest v4 client & video generation workflow, `/api/inngest` serve handler, outbox dispatcher, `createGenerationJob`, G03 `/api/jobs/[id]/cancel`, G04 `/api/jobs/[id]/retry`, typed job/stage/outbox schemas, and 13 tests | Root/web typecheck passed, production build passed, full suite 92 tests 0 failures |

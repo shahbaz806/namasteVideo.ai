@@ -63,10 +63,20 @@ export default function VideoReviewWorkspace({ projectId }: { projectId: string 
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
-  const [actionBusy, setActionBusy] = useState<'approve' | 'download' | null>(null);
-  const [statusMessage, setStatusMessage] = useState<{ kind: 'success' | 'error'; text: string } | null>(
+  const [actionBusy, setActionBusy] = useState<'approve' | 'download' | 'captions' | 'regenerate' | null>(null);
+  const [statusMessage, setStatusMessage] = useState<{ kind: 'success' | 'error'; text: string; needsStoryboard?: boolean } | null>(
     null
   );
+
+  const [captionScenes, setCaptionScenes] = useState<
+    Array<{
+      sceneId: string;
+      speechFingerprint: string;
+      captions: Array<{ id: string; sourceStart: number; sourceEnd: number; text: string }>;
+    }>
+  >([]);
+  const [captionEdits, setCaptionEdits] = useState<Record<string, string>>({});
+  const [captionsLoading, setCaptionsLoading] = useState(false);
 
   const selectedVideo = videos.find((v) => v.id === selectedId) ?? null;
 
@@ -143,6 +153,124 @@ export default function VideoReviewWorkspace({ projectId }: { projectId: string 
   useEffect(() => {
     refreshPreview(selectedVideo);
   }, [selectedVideo?.id, selectedVideo?.outputAssetId, selectedVideo?.state, refreshPreview]);
+
+  useEffect(() => {
+    if (!selectedVideo || (selectedVideo.state !== 'ready_for_review' && selectedVideo.state !== 'approved')) {
+      setCaptionScenes([]);
+      setCaptionEdits({});
+      return;
+    }
+    let cancelled = false;
+    setCaptionsLoading(true);
+    fetch(`/api/videos/${selectedVideo.id}/captions`, { cache: 'no-store' })
+      .then((res) => res.json())
+      .then((json) => {
+        if (cancelled) return;
+        const scenes = Array.isArray(json?.data?.scenes) ? json.data.scenes : [];
+        setCaptionScenes(scenes);
+        const edits: Record<string, string> = {};
+        for (const s of scenes) {
+          for (const c of s.captions) {
+            edits[c.id] = c.text;
+          }
+        }
+        setCaptionEdits(edits);
+      })
+      .catch(() => {
+        if (!cancelled) setCaptionScenes([]);
+      })
+      .finally(() => {
+        if (!cancelled) setCaptionsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedVideo?.id, selectedVideo?.state]);
+
+  const handleSaveCaptions = async () => {
+    if (!selectedVideo) return;
+    setActionBusy('captions');
+    setStatusMessage(null);
+    try {
+      const overrides = captionScenes.flatMap((s) =>
+        s.captions
+          .filter((c) => (captionEdits[c.id] ?? c.text) !== c.text)
+          .map((c) => ({
+            sceneId: s.sceneId,
+            speechFingerprint: s.speechFingerprint,
+            sourceStart: c.sourceStart,
+            sourceEnd: c.sourceEnd,
+            displayText: captionEdits[c.id] ?? c.text,
+          }))
+      );
+      if (overrides.length === 0) {
+        setStatusMessage({ kind: 'error', text: 'No caption formatting changes to apply.' });
+        return;
+      }
+      const res = await fetch(`/api/videos/${selectedVideo.id}/captions`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': makeIdempotencyKey('vid_cap'),
+        },
+        body: JSON.stringify({
+          expectedRenderSpecHash: selectedVideo.renderSpecHash,
+          overrides,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setStatusMessage({
+          kind: 'error',
+          text: json?.error?.message || 'Caption update failed.',
+          needsStoryboard: json?.error?.code === 'CAPTION_MEANING_CHANGE',
+        });
+        return;
+      }
+      setStatusMessage({
+        kind: 'success',
+        text: 'Caption rerender queued. Previous video output remains available below.',
+      });
+      await loadVideos();
+    } catch {
+      setStatusMessage({ kind: 'error', text: 'Network error while updating captions.' });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleRegenerate = async () => {
+    if (!selectedVideo) return;
+    setActionBusy('regenerate');
+    setStatusMessage(null);
+    try {
+      const res = await fetch(`/api/videos/${selectedVideo.id}/regenerate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': makeIdempotencyKey('vid_regen'),
+        },
+        body: JSON.stringify({ expectedRenderSpecHash: selectedVideo.renderSpecHash }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setStatusMessage({
+          kind: 'error',
+          text: json?.error?.message || 'Regenerate failed.',
+        });
+        return;
+      }
+      setStatusMessage({
+        kind: 'success',
+        text: 'New video generation queued. Previous version is preserved.',
+      });
+      await loadVideos();
+    } catch {
+      setStatusMessage({ kind: 'error', text: 'Network error while regenerating video.' });
+    } finally {
+      setActionBusy(null);
+    }
+  };
 
   const handleDownload = async () => {
     if (!selectedVideo?.outputAssetId) return;
@@ -415,9 +543,23 @@ export default function VideoReviewWorkspace({ projectId }: { projectId: string 
                   border: `1px solid ${
                     statusMessage.kind === 'error' ? 'rgba(224,108,117,0.35)' : 'rgba(88,196,139,0.35)'
                   }`,
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '12px',
+                  flexWrap: 'wrap',
                 }}
               >
-                {statusMessage.text}
+                <span>{statusMessage.text}</span>
+                {statusMessage.needsStoryboard && (
+                  <Link
+                    href={`/projects/${projectId}/storyboard`}
+                    className="button button--secondary"
+                    style={{ fontSize: '12px', minHeight: '30px', padding: '4px 10px' }}
+                  >
+                    Revise in Storyboard
+                  </Link>
+                )}
               </div>
             )}
 
@@ -430,6 +572,15 @@ export default function VideoReviewWorkspace({ projectId }: { projectId: string 
                 onClick={handleDownload}
               >
                 {actionBusy === 'download' ? 'Preparing download…' : 'Download MP4'}
+              </button>
+
+              <button
+                type="button"
+                className="button button--secondary"
+                disabled={!selectedVideo || actionBusy !== null}
+                onClick={handleRegenerate}
+              >
+                {actionBusy === 'regenerate' ? 'Queueing…' : 'Regenerate'}
               </button>
 
               {selectedVideo.state === 'ready_for_review' && (
@@ -558,6 +709,68 @@ export default function VideoReviewWorkspace({ projectId }: { projectId: string 
                 {selectedVideo.qa ? (selectedVideo.qa.passed ? 'Passed' : 'Failed') : 'Pending'}
               </dd>
             </dl>
+          </section>
+        )}
+
+        {isPlayable && (
+          <section
+            aria-label="Caption formatting editor"
+            style={{
+              background: 'var(--surface)',
+              border: '1px solid var(--border)',
+              borderRadius: 'var(--radius)',
+              padding: '20px',
+              fontSize: '13px',
+            }}
+          >
+            <h2 style={{ margin: '0 0 8px', fontSize: '16px', color: 'var(--text)' }}>
+              Caption Formatting
+            </h2>
+            <p style={{ margin: '0 0 12px', fontSize: '12px', color: 'var(--muted)' }}>
+              Adjust punctuation or casing without altering spoken narration. Spoken changes require returning to Storyboard.
+            </p>
+            {captionsLoading ? (
+              <div style={{ color: 'var(--muted)' }}>Loading captions…</div>
+            ) : captionScenes.length === 0 ? (
+              <div style={{ color: 'var(--muted)' }}>No caption spans available.</div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                {captionScenes.map((scene) =>
+                  scene.captions.map((cap) => (
+                    <label key={cap.id} style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                      <span style={{ fontSize: '11px', color: 'var(--muted)' }}>
+                        {scene.sceneId} [{cap.sourceStart}..{cap.sourceEnd})
+                      </span>
+                      <input
+                        type="text"
+                        value={captionEdits[cap.id] ?? cap.text}
+                        onChange={(e) =>
+                          setCaptionEdits((prev) => ({ ...prev, [cap.id]: e.target.value }))
+                        }
+                        maxLength={200}
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 'var(--radius)',
+                          border: '1px solid var(--border)',
+                          background: 'var(--canvas)',
+                          color: 'var(--text)',
+                          fontSize: '13px',
+                        }}
+                      />
+                    </label>
+                  ))
+                )}
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  disabled={actionBusy !== null}
+                  onClick={handleSaveCaptions}
+                  style={{ marginTop: '4px' }}
+                >
+                  {actionBusy === 'captions' ? 'Queueing rerender…' : 'Apply Caption Edits'}
+                </button>
+              </div>
+            )}
           </section>
         )}
       </aside>
