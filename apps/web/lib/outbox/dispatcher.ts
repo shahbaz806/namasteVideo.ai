@@ -146,3 +146,42 @@ export async function writeAndDispatch(record: OutboxRecord): Promise<void> {
     // Reconciler will retry
   });
 }
+
+
+/**
+ * Reconcile pending/expired-lease outbox records (F14).
+ * Queries pending records past `availableAt` or leased records past `lease.until`,
+ * resets expired leases to pending, and dispatches bounded batches.
+ */
+export async function reconcilePendingOutbox(limit = 20): Promise<number> {
+  const db = await getDb();
+  const col = db.collection<OutboxDocument>(COLLECTIONS.OUTBOX);
+  const now = new Date();
+
+  // Reclaim expired leases first
+  await col.updateMany(
+    {
+      state: 'leased',
+      'lease.until': { $lte: now },
+    },
+    {
+      $set: { state: 'pending', updatedAt: now },
+      $unset: { lease: '' },
+    }
+  );
+
+  const due = await col
+    .find({
+      state: 'pending',
+      availableAt: { $lte: now },
+    })
+    .sort({ availableAt: 1 })
+    .limit(limit)
+    .toArray();
+
+  for (const record of due) {
+    await dispatchOutboxEvent(record._id);
+  }
+
+  return due.length;
+}

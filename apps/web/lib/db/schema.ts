@@ -232,9 +232,80 @@ export interface OutboxDocument extends BaseDocument {
   lastError?: Record<string, unknown>;
 }
 
+export type VideoState = 'building' | 'validating' | 'ready_for_review' | 'approved' | 'failed';
+
+export interface ResolvedVoiceConfig {
+  preset: string;
+  label: string;
+  accent: string;
+  testOnly: boolean;
+}
+
+export interface VideoQaResult {
+  passed: boolean;
+  checks: Record<string, boolean>;
+}
+
 export interface VideoDocument extends ProjectOwnedDocument {
   storyboardId: string;
-  state: string;
+  storyApprovalId: string;
+  parentVideoId?: string | null;
+  renderSpec: Record<string, unknown>;
+  renderSpecHash: string;
+  state: VideoState;
+  timelineAssetId?: string | null;
+  outputAssetId?: string | null;
+  outputHash?: string | null;
+  durationSeconds?: number | null;
+  width: 1080;
+  height: 1920;
+  fps: 30;
+  qa?: VideoQaResult | null;
+  resolvedVoice: ResolvedVoiceConfig;
+  rendererBuildId: string;
+  finalApprovalId?: string | null;
+}
+
+export type RenderAttemptState =
+  | 'allocating'
+  | 'running'
+  | 'uploading'
+  | 'validating'
+  | 'succeeded'
+  | 'failed'
+  | 'stopping'
+  | 'stopped'
+  | 'outcome_unknown';
+
+export interface RenderAttemptDocument extends ProjectOwnedDocument {
+  jobId: string;
+  videoId: string;
+  stageId: string;
+  fence: number;
+  attemptNumber: number;
+  sandboxId?: string;
+  commandId?: string;
+  state: RenderAttemptState;
+  rendererBuildId: string;
+  deadlineAt: Date;
+  resultManifestKey: string;
+  slotId: string;
+  lastObservedAt?: Date;
+  error?: Record<string, unknown>;
+}
+
+export type ResourceType = 'render_global' | 'speech_global' | 'owner_stage';
+export type ResourceSlotState = 'free' | 'reserved' | 'active' | 'reclaiming';
+
+export interface ResourceSlotDocument extends BaseDocument {
+  resource: ResourceType;
+  slotNumber: number;
+  ownerId?: string;
+  attemptId?: string;
+  state: ResourceSlotState;
+  lease?: { holder: string; until: Date; fence: number };
+  deadlineAt?: Date;
+  providerResourceId?: string;
 }
 
 export interface ApprovalDocument extends ProjectOwnedDocument {

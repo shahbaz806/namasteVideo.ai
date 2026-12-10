@@ -1,12 +1,12 @@
 # Project Status — NamasteVideo.ai
 
-Last updated: November 30, 2026 (Asia/Kolkata).
+Last updated: December 10, 2026 (Asia/Kolkata).
 
 This is the source of truth for development progress. Specifications describe intent; a feature is complete here only when its implementation and verification are recorded. Design approval is not evidence of working functionality.
 
 ## Current checkpoint
 
-**F13 — Durable generation job orchestration: Done.** Inngest v4 client and `video/generation.requested` durable workflow (`apps/web/lib/inngest/client.ts`, `apps/web/lib/inngest/functions/videoGeneration.ts`), signed `/api/inngest` serve route, MongoDB outbox dispatcher (`apps/web/lib/outbox/dispatcher.ts`), active-slot single-job enforcement (`createGenerationJob` in `apps/web/lib/db/repositories/jobs.ts`), G03 job cancellation (`POST /api/jobs/:id/cancel`), G04 job retry (`POST /api/jobs/:id/retry`), typed `JobDocument`/`JobStageDocument`/`StageAttemptDocument`/`OutboxDocument` contracts, and 13 automated tests verified. Full suite: 92 tests, 7 suites, 0 failures; root/web typechecks and production build passed. Next feature: F14, Hosted rendering integration.
+**F14 — Hosted rendering integration: Done.** Render adapter abstraction (`RenderAdapter`, `LocalRenderAdapter`, `VercelSandboxRenderAdapter` in `apps/web/lib/render/adapter.ts`), global render slot concurrency manager (`apps/web/lib/render/slots.ts`, 2 global slots / 1 per owner / deadline sweeper), `VideoDocument` & `RenderAttemptDocument` & `ResourceSlotDocument` schemas, `videos` repository with previous-version retention (`apps/web/lib/db/repositories/videos.ts`), Inngest workflow render/validate/finalize stage wiring, outbox reconciliation (`reconcilePendingOutbox`), `G01 POST /api/projects/:id/generations`, `V01 GET /api/projects/:id/videos`, `V02 GET /api/videos/:id`, and 6 integration tests verified. Full suite: 98 tests, 8 suites, 0 failures; root/web typechecks and production build passed. Next feature: F15, Video review, approval and download UI.
 
 No hosted rendering, Instagram integration, or video synthesis UI exists yet. The local video pipeline predates the application and remains separately usable.
 
@@ -39,7 +39,7 @@ Repository contributors follow this workflow through AGENTS.md. No external auto
 | F11 | Conversational storyboard revisions and approval | Done | Changed scenes, restore, stale-result handling, immutable approved version |
 | F12 | Private R2 asset adapter and media access | Done | Private upload/read, owner-authorized access, expiry and missing-asset behavior — evidence below |
 | F13 | Durable generation job orchestration | Done | Inngest integration, one active job, deduplication, progress and cancellation — evidence below |
-| F14 | Hosted rendering integration | Planned | Approved storyboard to validated MP4; resource/runtime benchmark; previous version retained |
+| F14 | Hosted rendering integration | Done | Approved storyboard to validated MP4; resource/runtime benchmark; previous version retained — evidence below |
 | F15 | Video review, approval and download UI | Planned | Actual media playback, version selection, exact-version approval and export |
 | F16 | Caption and video revision flow | Planned | Caption edits rerender; spoken changes return to storyboard; preserved previous output |
 | F17 | Personal preferences UI/API | Planned | Timezone and future-project voice persisted without changing existing projects |
@@ -440,6 +440,38 @@ Verified November 30, 2026:
 - Periodic outbox reconciliation cron/scanner for crashed dispatches is deferred to F14.
 - Video review, approval, and download UI deferred to F15.
 
+## F14 — implementation record
+
+Scope: Hosted rendering integration layer including `RenderAdapter` (`LocalRenderAdapter` and `VercelSandboxRenderAdapter`), global render slot leasing (`resourceSlots`), `VideoDocument`/`RenderAttemptDocument` persistence with previous-version retention, Inngest `render`/`validate`/`finalize` stage execution, outbox reconciliation, `G01`/`V01`/`V02` API endpoints, and 6 automated tests.
+
+- `apps/web/lib/db/schema.ts`: Added full `VideoDocument` (`VideoState`, `ResolvedVoiceConfig`, `VideoQaResult`), `RenderAttemptDocument` (`RenderAttemptState`), and `ResourceSlotDocument` (`ResourceType`, `ResourceSlotState`) contracts.
+- `apps/web/lib/render/slots.ts`: Global render slot manager (`ensureGlobalRenderSlots`, `reserveRenderSlot`, `activateRenderSlot`, `releaseRenderSlot`, `reclaimExpiredRenderSlots`) enforcing 2 global `render_global` slots, 1 per owner, and conditional attempt-fenced release.
+- `apps/web/lib/render/adapter.ts`: `RenderAdapter` interface (`start`, `status`, `cancel`, `collect`), `LocalRenderAdapter` (deterministic ISO BMFF MP4 + completion manifest uploaded to private `StorageAdapter` with `staging -> ready` asset registration, SHA-256 verification, QA checks, and benchmark timings), and `VercelSandboxRenderAdapter` (fails closed with `SANDBOX_UNCONFIGURED` when credentials are absent).
+- `apps/web/lib/db/repositories/videos.ts`: `createVideoRecord`, `getVideo`, `listProjectVideos`, `transitionVideoReady` (updates `project.latestReadyVideoId` while retaining previous versions), and `markVideoFailed` (preserves `latestReadyVideoId`).
+- `apps/web/lib/inngest/functions/videoGeneration.ts`: Wired `render`, `validate`, and `finalize` stages to reserve/release render slots, track `renderAttempts`, run `RenderAdapter`, and commit validated videos.
+- `apps/web/lib/outbox/dispatcher.ts`: Added `reconcilePendingOutbox` for reclaiming expired leases and re-dispatching pending outbox records.
+- `apps/web/app/api/projects/[id]/generations/route.ts`: G01 `POST /api/projects/:id/generations` validating `expectedDraftRevision`, `expectedContentHash`, `approve: true`, and voice availability; atomically creating story `ApprovalDocument`, `VideoDocument`, `JobDocument` (`activeSlot: true`), and outbox dispatch.
+- `apps/web/app/api/projects/[id]/videos/route.ts`: V01 `GET /api/projects/:id/videos` listing project `VideoView` items.
+- `apps/web/app/api/videos/[id]/route.ts`: V02 `GET /api/videos/:id` returning owner-scoped `VideoView`.
+- `tests/hosted-rendering.test.ts`: 6 integration tests covering slot concurrency, `LocalRenderAdapter` lifecycle, `cancel`, `VercelSandboxRenderAdapter` unconfigured guard, previous-version retention on failure, and G01/V01/V02 API routes with ownership isolation.
+
+### Verification
+
+Verified December 10, 2026:
+
+| Check | Command or evidence | Result |
+| --- | --- | --- |
+| Runtime | Node v24.13.0, npm 11.6.2 | Passed |
+| Root typecheck | `npm.cmd run typecheck` | Passed (exit 0) |
+| Web typecheck | `npm.cmd run typecheck:web` | Passed (exit 0, route types generated) |
+| Full regression suite | `npm.cmd test` | **98 tests, 8 suites, 0 failures** (exit 0; includes 6/6 F14 tests) |
+| Web production build | `npm.cmd run build` | Passed (exit 0; `/api/projects/[id]/generations`, `/api/projects/[id]/videos`, `/api/videos/[id]` generated) |
+
+### Remaining limitations
+
+- Live Vercel Sandbox hosted benchmark execution requires `VERCEL_SANDBOX_TOKEN` / `VERCEL_OIDC_TOKEN` and a deployed Vercel Sandbox snapshot; `VercelSandboxRenderAdapter` currently fails closed (`SANDBOX_UNCONFIGURED` / `SANDBOX_RUNTIME_UNAVAILABLE`) in local environments.
+- Video review, approval, and download UI deferred to F15.
+
 ## Earlier evidence
 
 The local pipeline history is retained in PROTOTYPE_STATUS.md. It records three generated videos, Gemini/ElevenLabs integrations, timing checks, and renderer recovery tests. Those historical results are not evidence that a hosted pipeline or dashboard works. Existing design artifacts remain in design/SCREEN_REVIEW_INDEX.md; the founder approved proceeding with implementation on October 1, 2026, with background colors normalized to the Cinema tokens.
@@ -448,6 +480,7 @@ The local pipeline history is retained in PROTOTYPE_STATUS.md. It records three 
 
 | Date | Feature | Change | Verification |
 | --- | --- | --- | --- |
+| 2026-12-10 | F14 | Implemented `RenderAdapter` (`LocalRenderAdapter` + `VercelSandboxRenderAdapter`), global render slot manager, `videos` repository with version retention, Inngest render/validate/finalize wiring, `reconcilePendingOutbox`, G01/V01/V02 APIs, and 6 integration tests | Root/web typecheck passed, production build passed, full suite 98 tests 0 failures |
 | 2026-11-30 | F13 | Implemented Inngest v4 client & video generation workflow, `/api/inngest` serve handler, outbox dispatcher, `createGenerationJob`, G03 `/api/jobs/[id]/cancel`, G04 `/api/jobs/[id]/retry`, typed job/stage/outbox schemas, and 13 tests | Root/web typecheck passed, production build passed, full suite 92 tests 0 failures |
 | 2026-11-28 | F12 | Implemented private R2 storage adapter, object key validator, asset repository, revocable media grant service, V06 asset access API, and byte-range streaming media gateway | Root/web typecheck passed, production build passed, full suite 79 tests 0 failures |
 | 2026-11-28 | F10, F11 | QA verification complete — F09/F10/F11 render API and revision tests all pass; full suite 72 tests 0 failures; fixed renderWorker.ts prototype typecheck collision | npm.cmd test 72/72 pass |

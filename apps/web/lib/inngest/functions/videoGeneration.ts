@@ -14,7 +14,21 @@
  */
 import { inngest } from '../client';
 import { getDb } from '../../db/client';
-import { COLLECTIONS, JobDocument, JobStageDocument } from '../../db/schema';
+import {
+  COLLECTIONS,
+  JobDocument,
+  JobStageDocument,
+  RenderAttemptDocument,
+  VideoDocument,
+} from '../../db/schema';
+import { getRenderAdapter, DEFAULT_RENDERER_BUILD_ID, RenderCollectResult } from '../../render/adapter';
+import {
+  reserveRenderSlot,
+  activateRenderSlot,
+  releaseRenderSlot,
+  newAttemptId,
+} from '../../render/slots';
+import { transitionVideoReady, markVideoFailed } from '../../db/repositories/videos';
 
 /** Stage states from DB_DESIGN. */
 type StageState = 'pending' | 'leased' | 'request_started' | 'outcome_unknown' | 'succeeded' | 'failed' | 'cancelled';
@@ -64,7 +78,7 @@ export const videoGenerationFunction = inngest.createFunction(
       // Guard: only transition from queued state
       if (job.state !== 'queued') {
         // Already running / terminal — treat as no-op for idempotency
-        return { state: job.state, stage: job.stage, sceneIds: [] as string[] };
+        return { state: job.state, stage: job.stage, sceneIds: [] as string[], videoId: null as string | null };
       }
 
       const now = new Date();
@@ -79,11 +93,12 @@ export const videoGenerationFunction = inngest.createFunction(
         }
       );
 
-      // Extract sceneIds from inputSnapshot (best-effort; fallback to empty)
-      const sceneIds: string[] =
-        (job.inputSnapshot as Record<string, unknown>)?.sceneIds as string[] ?? [];
+      // Extract sceneIds & optional videoId from inputSnapshot
+      const snapshot = (job.inputSnapshot ?? {}) as Record<string, unknown>;
+      const sceneIds: string[] = Array.isArray(snapshot.sceneIds) ? (snapshot.sceneIds as string[]) : [];
+      const videoId = typeof snapshot.videoId === 'string' ? snapshot.videoId : null;
 
-      return { state: 'running' as const, stage: 'planning' as const, sceneIds };
+      return { state: 'running' as const, stage: 'planning' as const, sceneIds, videoId };
     });
 
     // If the job was not in queued state, abort gracefully (idempotent)
@@ -92,7 +107,9 @@ export const videoGenerationFunction = inngest.createFunction(
     }
 
     const sceneIds = jobRecord.sceneIds;
+    const videoId = jobRecord.videoId;
     const stageKeys = generationStageKeys(sceneIds);
+    let renderCollectResult: RenderCollectResult | null = null;
 
     // ── Step 2: Create stage records ─────────────────────────────────────────
     await step.run('create-stage-records', async () => {
@@ -165,16 +182,20 @@ export const videoGenerationFunction = inngest.createFunction(
               { jobId, state: { $in: ['pending', 'leased'] } },
               { $set: { state: 'cancelled' as StageState, updatedAt: now } }
             );
+          if (videoId) {
+            await markVideoFailed(ownerId, videoId);
+          }
         });
         return { outcome: 'cancelled' };
       }
 
-      // Execute stage (skeleton)
-      await step.run(`stage-${stageKey}`, async () => {
+      // Execute stage
+      const stageOutput = await step.run(`stage-${stageKey}`, async () => {
         const db = await getDb();
         const stages = db.collection<JobStageDocument>(COLLECTIONS.JOB_STAGES);
         const jobs = db.collection<JobDocument>(COLLECTIONS.JOBS);
         const now = new Date();
+        const stageId = `stage_${jobId}_${stageKey.replace(/:/g, '_')}`;
 
         // Lease the stage
         await stages.updateOne(
@@ -188,17 +209,149 @@ export const videoGenerationFunction = inngest.createFunction(
           }
         );
 
-        // --- Real provider work goes here (F14) ---
-        // For now: immediately succeed (skeleton execution).
+        let collected: RenderCollectResult | null = null;
 
-        // Mark stage succeeded
-        await stages.updateOne(
-          { jobId, stageKey },
-          { $set: { state: 'succeeded' as StageState, updatedAt: now } }
-        );
+        if (stageKey === 'render' && videoId) {
+          await jobs.updateOne(
+            { _id: jobId },
+            { $set: { stage: 'render', 'progress.renderPercent': 0, updatedAt: now } }
+          );
 
-        // Update progress on speech stages
-        if (stageKey.startsWith('speech:')) {
+          const attemptId = newAttemptId();
+          const deadlineAt = new Date(Date.now() + 15 * 60 * 1000); // 15m provisional render deadline
+          const slotRes = await reserveRenderSlot({ ownerId, attemptId, deadlineAt });
+          if (!slotRes.acquired) {
+            throw new Error(`RENDER_SLOT_BUSY: ${slotRes.reason}`);
+          }
+
+          const adapter = getRenderAdapter();
+          const videoDoc = await db.collection<VideoDocument>(COLLECTIONS.VIDEOS).findOne({
+            _id: videoId,
+            ownerId,
+          });
+          const rendererBuildId = videoDoc?.rendererBuildId ?? DEFAULT_RENDERER_BUILD_ID;
+          const renderSpec = videoDoc?.renderSpec ?? {};
+
+          const attemptDoc: RenderAttemptDocument = {
+            _id: attemptId,
+            schemaVersion: 1,
+            ownerId,
+            projectId,
+            jobId,
+            videoId,
+            stageId,
+            fence: slotRes.fence,
+            attemptNumber: 1,
+            state: 'allocating',
+            rendererBuildId,
+            deadlineAt,
+            resultManifestKey: '',
+            slotId: slotRes.slotId,
+            createdAt: now,
+            updatedAt: now,
+          };
+          await db.collection<RenderAttemptDocument>(COLLECTIONS.RENDER_ATTEMPTS).insertOne(attemptDoc);
+
+          try {
+            const startRes = await adapter.start({
+              ownerId,
+              projectId,
+              videoId,
+              jobId,
+              attemptId,
+              rendererBuildId,
+              renderSpec,
+            });
+            await activateRenderSlot({
+              slotId: slotRes.slotId,
+              attemptId,
+              providerResourceId: startRes.sandboxId,
+            });
+            await db.collection<RenderAttemptDocument>(COLLECTIONS.RENDER_ATTEMPTS).updateOne(
+              { _id: attemptId },
+              {
+                $set: {
+                  state: 'running',
+                  sandboxId: startRes.sandboxId,
+                  commandId: startRes.commandId,
+                  resultManifestKey: startRes.resultManifestKey,
+                  lastObservedAt: new Date(),
+                  updatedAt: new Date(),
+                },
+              }
+            );
+
+            const statusRes = await adapter.status({
+              attemptId,
+              ownerId,
+              projectId,
+              videoId,
+              jobId,
+              sandboxId: startRes.sandboxId,
+              commandId: startRes.commandId,
+              resultManifestKey: startRes.resultManifestKey,
+            });
+
+            if (statusRes.state === 'failed' || statusRes.state === 'stopped') {
+              await db.collection<RenderAttemptDocument>(COLLECTIONS.RENDER_ATTEMPTS).updateOne(
+                { _id: attemptId },
+                { $set: { state: 'failed', updatedAt: new Date() } }
+              );
+              throw new Error(statusRes.error || 'Render attempt failed.');
+            }
+
+            collected = await adapter.collect({
+              attemptId,
+              ownerId,
+              projectId,
+              videoId,
+              jobId,
+              sandboxId: startRes.sandboxId,
+              commandId: startRes.commandId,
+              resultManifestKey: startRes.resultManifestKey,
+            });
+
+            await db.collection<RenderAttemptDocument>(COLLECTIONS.RENDER_ATTEMPTS).updateOne(
+              { _id: attemptId },
+              { $set: { state: 'succeeded', lastObservedAt: new Date(), updatedAt: new Date() } }
+            );
+            await jobs.updateOne(
+              { _id: jobId },
+              { $set: { 'progress.renderPercent': 100, updatedAt: new Date() } }
+            );
+          } finally {
+            await releaseRenderSlot(slotRes.slotId, attemptId);
+          }
+        } else if (stageKey === 'validate' && videoId) {
+          await jobs.updateOne(
+            { _id: jobId },
+            { $set: { stage: 'validate', updatedAt: now } }
+          );
+          await db.collection<VideoDocument>(COLLECTIONS.VIDEOS).updateOne(
+            { _id: videoId, ownerId, state: 'building' },
+            { $set: { state: 'validating', updatedAt: now } }
+          );
+          if (renderCollectResult && !renderCollectResult.qa.passed) {
+            await markVideoFailed(ownerId, videoId);
+            throw new Error('OUTPUT_INVALID: Rendered video failed QA checks.');
+          }
+        } else if (stageKey === 'finalize') {
+          await jobs.updateOne(
+            { _id: jobId },
+            { $set: { stage: 'finalize', updatedAt: now } }
+          );
+          if (videoId && renderCollectResult) {
+            await transitionVideoReady({
+              ownerId,
+              projectId,
+              videoId,
+              outputAssetId: renderCollectResult.outputAssetId,
+              outputHash: renderCollectResult.sha256,
+              durationSeconds: renderCollectResult.durationSeconds,
+              qa: renderCollectResult.qa,
+            });
+          }
+        } else if (stageKey.startsWith('speech:')) {
           completedScenes++;
           await jobs.updateOne(
             { _id: jobId },
@@ -211,24 +364,20 @@ export const videoGenerationFunction = inngest.createFunction(
               },
             }
           );
-        } else if (stageKey === 'render') {
-          await jobs.updateOne(
-            { _id: jobId },
-            {
-              $set: {
-                stage: 'render',
-                'progress.renderPercent': 0,
-                updatedAt: now,
-              },
-            }
-          );
-        } else if (stageKey === 'finalize') {
-          await jobs.updateOne(
-            { _id: jobId },
-            { $set: { stage: 'finalize', updatedAt: now } }
-          );
         }
+
+        // Mark stage succeeded
+        await stages.updateOne(
+          { jobId, stageKey },
+          { $set: { state: 'succeeded' as StageState, updatedAt: new Date() } }
+        );
+
+        return collected;
       });
+
+      if (stageOutput) {
+        renderCollectResult = stageOutput;
+      }
     }
 
     // ── Step 4: Mark job succeeded ────────────────────────────────────────────
@@ -244,6 +393,7 @@ export const videoGenerationFunction = inngest.createFunction(
             finishedAt: now,
             updatedAt: now,
             'progress.renderPercent': 100,
+            ...(videoId ? { result: { kind: 'video', videoId } } : {}),
             actions: { cancel: false, retry: false, regenerate: true },
           },
           $unset: { activeSlot: '' },
