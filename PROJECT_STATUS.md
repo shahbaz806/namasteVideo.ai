@@ -6,7 +6,7 @@ This is the source of truth for development progress. Specifications describe in
 
 ## Current checkpoint
 
-**F14 — Hosted rendering integration: Done.** Render adapter abstraction (`RenderAdapter`, `LocalRenderAdapter`, `VercelSandboxRenderAdapter` in `apps/web/lib/render/adapter.ts`), global render slot concurrency manager (`apps/web/lib/render/slots.ts`, 2 global slots / 1 per owner / deadline sweeper), `VideoDocument` & `RenderAttemptDocument` & `ResourceSlotDocument` schemas, `videos` repository with previous-version retention (`apps/web/lib/db/repositories/videos.ts`), Inngest workflow render/validate/finalize stage wiring, outbox reconciliation (`reconcilePendingOutbox`), `G01 POST /api/projects/:id/generations`, `V01 GET /api/projects/:id/videos`, `V02 GET /api/videos/:id`, and 6 integration tests verified. Full suite: 98 tests, 8 suites, 0 failures; root/web typechecks and production build passed. Next feature: F15, Video review, approval and download UI.
+**F15 — Video review, approval and download UI: Done.** `V05 POST /api/videos/:id/approve` (`apps/web/app/api/videos/[id]/approve/route.ts` and `approveVideo` in `apps/web/lib/db/repositories/videos.ts`) with `VIDEO_NOT_READY`/`HASH_MISMATCH` guards and canonical `subjectHash` recording, Cinema-styled `VideoReviewWorkspace` (`apps/web/components/video/VideoReviewWorkspace.tsx`) with version selector, signed V06 preview playback, MP4 download, exact-version approval, and `/projects/[id]/video` page (`apps/web/app/projects/[id]/video/page.tsx`). Full suite: 101 tests, 9 suites, 0 failures; root/web typechecks and production build passed. Next feature: F16, Caption and video revision flow.
 
 No hosted rendering, Instagram integration, or video synthesis UI exists yet. The local video pipeline predates the application and remains separately usable.
 
@@ -40,7 +40,7 @@ Repository contributors follow this workflow through AGENTS.md. No external auto
 | F12 | Private R2 asset adapter and media access | Done | Private upload/read, owner-authorized access, expiry and missing-asset behavior — evidence below |
 | F13 | Durable generation job orchestration | Done | Inngest integration, one active job, deduplication, progress and cancellation — evidence below |
 | F14 | Hosted rendering integration | Done | Approved storyboard to validated MP4; resource/runtime benchmark; previous version retained — evidence below |
-| F15 | Video review, approval and download UI | Planned | Actual media playback, version selection, exact-version approval and export |
+| F15 | Video review, approval and download UI | Done | Actual media playback, version selection, exact-version approval and export — evidence below |
 | F16 | Caption and video revision flow | Planned | Caption edits rerender; spoken changes return to storyboard; preserved previous output |
 | F17 | Personal preferences UI/API | Planned | Timezone and future-project voice persisted without changing existing projects |
 | F18 | Personal Instagram authorization | Planned | Official connect/callback, eligibility, reconnect/disconnect and owner isolation |
@@ -472,6 +472,34 @@ Verified December 10, 2026:
 - Live Vercel Sandbox hosted benchmark execution requires `VERCEL_SANDBOX_TOKEN` / `VERCEL_OIDC_TOKEN` and a deployed Vercel Sandbox snapshot; `VercelSandboxRenderAdapter` currently fails closed (`SANDBOX_UNCONFIGURED` / `SANDBOX_RUNTIME_UNAVAILABLE`) in local environments.
 - Video review, approval, and download UI deferred to F15.
 
+## F15 — implementation record
+
+Scope: Exact-version video approval (`V05 POST /api/videos/:id/approve`), Video Review & Approval workspace UI with signed V06 playback, version selection, MP4 download, and QA/hash provenance panel (`/projects/[id]/video`).
+
+- `apps/web/lib/db/repositories/videos.ts`: Added `approveVideo` enforcing `ready_for_review` state check (`VIDEO_NOT_READY`), `expectedOutputHash` & `expectedRenderSpecHash` verification (`HASH_MISMATCH`), canonical SHA-256 `subjectHash` calculation, `ApprovalDocument` insertion (`kind: 'video'`), `ProjectDocument.selectedVideoId` update, and idempotency receipt replay.
+- `apps/web/app/api/videos/[id]/approve/route.ts`: `V05 POST /api/videos/:id/approve` authenticated endpoint requiring `Idempotency-Key` and `approve: true`.
+- `apps/web/components/video/VideoReviewWorkspace.tsx`: Cinema-styled client workspace loading `GET /api/projects/:id/videos`, switching between rendered versions, acquiring short-lived V06 preview/download grants (`POST /api/assets/:id/access`), rendering an HTML5 9:16 video player with grant refresh, triggering MP4 download (allowed before approval), and submitting exact-version approval (`V05`).
+- `apps/web/app/projects/[id]/video/layout.tsx` & `apps/web/app/projects/[id]/video/page.tsx`: App Router video review route with `StepIndicator` (`currentStep="video"`) and `noindex` metadata.
+- `tests/video-review.test.ts`: 3 integration tests verifying `VIDEO_NOT_READY`, `HASH_MISMATCH`, cross-user isolation (404), exact-version approval + idempotent replay, V06 preview & download grants on `ready_for_review` videos, and `noindex` metadata.
+
+### Verification
+
+Verified December 10, 2026:
+
+| Check | Command or evidence | Result |
+| --- | --- | --- |
+| Runtime | Node v24.13.0, npm 11.6.2 | Passed |
+| Root typecheck | `npm.cmd run typecheck` | Passed (exit 0) |
+| Web typecheck | `npm.cmd run typecheck:web` | Passed (exit 0, route types generated) |
+| Full regression suite | `npm.cmd test` | **101 tests, 9 suites, 0 failures** (exit 0; includes 3/3 F15 tests) |
+| Web production build | `npm.cmd run build` | Passed (exit 0; `/api/videos/[id]/approve` and `/projects/[id]/video` generated) |
+
+### Remaining limitations
+
+- Caption editing (`V03`/`V04`) and video revision flow deferred to F16.
+- Personal preferences UI/API deferred to F17.
+- Instagram connection and publishing deferred to F18–F20.
+
 ## Earlier evidence
 
 The local pipeline history is retained in PROTOTYPE_STATUS.md. It records three generated videos, Gemini/ElevenLabs integrations, timing checks, and renderer recovery tests. Those historical results are not evidence that a hosted pipeline or dashboard works. Existing design artifacts remain in design/SCREEN_REVIEW_INDEX.md; the founder approved proceeding with implementation on October 1, 2026, with background colors normalized to the Cinema tokens.
@@ -480,6 +508,7 @@ The local pipeline history is retained in PROTOTYPE_STATUS.md. It records three 
 
 | Date | Feature | Change | Verification |
 | --- | --- | --- | --- |
+| 2026-12-10 | F15 | Implemented `V05 POST /api/videos/:id/approve`, `approveVideo` repository helper, `VideoReviewWorkspace` UI with V06 playback/download and version selection, `/projects/[id]/video` page, and 3 integration tests | Root/web typecheck passed, production build passed, full suite 101 tests 0 failures |
 | 2026-12-10 | F14 | Implemented `RenderAdapter` (`LocalRenderAdapter` + `VercelSandboxRenderAdapter`), global render slot manager, `videos` repository with version retention, Inngest render/validate/finalize wiring, `reconcilePendingOutbox`, G01/V01/V02 APIs, and 6 integration tests | Root/web typecheck passed, production build passed, full suite 98 tests 0 failures |
 | 2026-11-30 | F13 | Implemented Inngest v4 client & video generation workflow, `/api/inngest` serve handler, outbox dispatcher, `createGenerationJob`, G03 `/api/jobs/[id]/cancel`, G04 `/api/jobs/[id]/retry`, typed job/stage/outbox schemas, and 13 tests | Root/web typecheck passed, production build passed, full suite 92 tests 0 failures |
 | 2026-11-28 | F12 | Implemented private R2 storage adapter, object key validator, asset repository, revocable media grant service, V06 asset access API, and byte-range streaming media gateway | Root/web typecheck passed, production build passed, full suite 79 tests 0 failures |
