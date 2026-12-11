@@ -21,7 +21,10 @@ export default function DashboardPage() {
           </p>
         </div>
 
-        <div>
+        <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+          <Link href="/settings" className="button button--secondary">
+            Preferences
+          </Link>
           <form action="/api/session/sign-out" method="POST">
             <button type="submit" className="button button--secondary">
               Sign out

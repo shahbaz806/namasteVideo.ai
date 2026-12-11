@@ -1,12 +1,12 @@
 # Project Status — NamasteVideo.ai
 
-Last updated: December 10, 2026 (Asia/Kolkata).
+Last updated: December 11, 2026 (Asia/Kolkata).
 
 This is the source of truth for development progress. Specifications describe intent; a feature is complete here only when its implementation and verification are recorded. Design approval is not evidence of working functionality.
 
 ## Current checkpoint
 
-**F16 — Caption and video revision flow: Done.** Caption extraction and override validation (`apps/web/lib/captions/revisions.ts`) with half-open Unicode code-point span checks, overlap rejection, and `CAPTION_MEANING_CHANGE` detection; `V03 GET /api/videos/:id/captions` & `V04 PATCH /api/videos/:id/captions` (`apps/web/app/api/videos/[id]/captions/route.ts`); `G05 POST /api/videos/:id/regenerate` (`apps/web/app/api/videos/[id]/regenerate/route.ts`) preserving previous outputs; Caption Formatting editor & Regenerate controls in `VideoReviewWorkspace` (`apps/web/components/video/VideoReviewWorkspace.tsx`) with Storyboard return link on spoken changes; and 3 integration tests (`tests/caption-revisions.test.ts`). Full suite: 104 tests, 10 suites, 0 failures; root/web typechecks and production build passed. Next feature: F17, Personal preferences UI/API.
+**F17 — Personal preferences UI/API: Done.** Preferences repository (`apps/web/lib/db/repositories/preferences.ts`) with IANA timezone validation (`Intl.DateTimeFormat`), auditioned voice validation, and CAS `expectedRevision` guards; `P08 GET /api/preferences` and `P09 PATCH /api/preferences` (`apps/web/app/api/preferences/route.ts`); Cinema-styled `PreferencesForm` (`apps/web/components/preferences/PreferencesForm.tsx`) at `/settings` (`apps/web/app/settings/page.tsx`) linked from `/dashboard`; and 4 integration tests (`tests/preferences.test.ts`) verifying future-project-only default voice inheritance. Full suite: 108 tests, 11 suites, 0 failures; root/web typechecks and production build passed. Next feature: F18, Personal Instagram authorization.
 
 No hosted rendering, Instagram integration, or video synthesis UI exists yet. The local video pipeline predates the application and remains separately usable.
 
@@ -42,7 +42,7 @@ Repository contributors follow this workflow through AGENTS.md. No external auto
 | F14 | Hosted rendering integration | Done | Approved storyboard to validated MP4; resource/runtime benchmark; previous version retained — evidence below |
 | F15 | Video review, approval and download UI | Done | Actual media playback, version selection, exact-version approval and export — evidence below |
 | F16 | Caption and video revision flow | Done | Caption edits rerender; spoken changes return to storyboard; preserved previous output — evidence below |
-| F17 | Personal preferences UI/API | Planned | Timezone and future-project voice persisted without changing existing projects |
+| F17 | Personal preferences UI/API | Done | Timezone and future-project voice persisted without changing existing projects — evidence below |
 | F18 | Personal Instagram authorization | Planned | Official connect/callback, eligibility, reconnect/disconnect and owner isolation |
 | F19 | Reviewed Post now flow | Planned | Exact asset/account/caption; confirmed publication; duplicate/unknown-outcome protection |
 | F20 | Scheduling and schedule management | Planned | Timezone/DST/lead-time validation; durable dispatch; cancel/replace/reconnect races |
@@ -527,6 +527,32 @@ Verified December 10, 2026:
 - Personal preferences UI/API deferred to F17.
 - Instagram connection and publishing deferred to F18–F20.
 
+## F17 — implementation record
+
+Scope: Personal preferences repository (`apps/web/lib/db/repositories/preferences.ts`), `P08 GET` / `P09 PATCH /api/preferences`, Cinema-styled `/settings` UI (`PreferencesForm`), `/dashboard` navigation link, and 4 integration tests.
+
+- `apps/web/lib/db/repositories/preferences.ts`: `getOrCreatePreferences` (`Asia/Kolkata`, `daniel-test` defaults), `isValidIanaTimezone` (`Intl.DateTimeFormat`), and `updatePreferences` enforcing `INVALID_TIMEZONE`, `VOICE_UNAVAILABLE`, and CAS `REVISION_CONFLICT` without mutating existing project drafts.
+- `apps/web/app/api/preferences/route.ts`: Authenticated `GET` (`P08`) and `PATCH` (`P09`) endpoints.
+- `apps/web/components/preferences/PreferencesForm.tsx` & `apps/web/app/settings/page.tsx`: Cinema-styled preferences form with curated + custom IANA timezone input, auditioned voice selector, and explicit future-projects-only guidance, protected by existing `/settings` middleware rule and `noindex` metadata.
+- `apps/web/app/dashboard/page.tsx`: Added "Preferences" link to `/settings`.
+- `tests/preferences.test.ts`: 4 integration tests covering auth enforcement, `INVALID_TIMEZONE`, `VOICE_UNAVAILABLE`, `REVISION_CONFLICT`, future-project-only voice inheritance vs existing project preservation, and `noindex` metadata.
+
+### Verification
+
+Verified December 11, 2026:
+
+| Check | Command or evidence | Result |
+| --- | --- | --- |
+| Runtime | Node v24.13.0, npm 11.6.2 | Passed |
+| Root typecheck | `npm.cmd run typecheck` | Passed (exit 0) |
+| Web typecheck | `npm.cmd run typecheck:web` | Passed (exit 0, route types generated) |
+| Full regression suite | `npm.cmd test` | **108 tests, 11 suites, 0 failures** (exit 0; includes 4/4 F17 tests) |
+| Web production build | `npm.cmd run build` | Passed (exit 0; `/api/preferences` and `/settings` generated) |
+
+### Remaining limitations
+
+- Instagram connection and publishing deferred to F18–F20.
+
 ## Earlier evidence
 
 The local pipeline history is retained in PROTOTYPE_STATUS.md. It records three generated videos, Gemini/ElevenLabs integrations, timing checks, and renderer recovery tests. Those historical results are not evidence that a hosted pipeline or dashboard works. Existing design artifacts remain in design/SCREEN_REVIEW_INDEX.md; the founder approved proceeding with implementation on October 1, 2026, with background colors normalized to the Cinema tokens.
@@ -535,6 +561,7 @@ The local pipeline history is retained in PROTOTYPE_STATUS.md. It records three 
 
 | Date | Feature | Change | Verification |
 | --- | --- | --- | --- |
+| 2026-12-11 | F17 | Implemented `P08`/`P09` `/api/preferences`, `preferences` repository with IANA timezone & voice validation, `/settings` `PreferencesForm` UI, `/dashboard` link, and 4 integration tests | Root/web typecheck passed, production build passed, full suite 108 tests 0 failures |
 | 2026-12-10 | F16 | Implemented `V03`/`V04` `/api/videos/[id]/captions`, `G05` `/api/videos/[id]/regenerate`, `lib/captions/revisions.ts`, `VideoReviewWorkspace` caption editor & regenerate controls, and 3 tests | Root/web typecheck passed, production build passed, full suite 104 tests 0 failures |
 | 2026-12-10 | F15 | Implemented `V05 POST /api/videos/:id/approve`, `approveVideo` repository helper, `VideoReviewWorkspace` UI with V06 playback/download and version selection, `/projects/[id]/video` page, and 3 integration tests | Root/web typecheck passed, production build passed, full suite 101 tests 0 failures |
 | 2026-12-10 | F14 | Implemented `RenderAdapter` (`LocalRenderAdapter` + `VercelSandboxRenderAdapter`), global render slot manager, `videos` repository with version retention, Inngest render/validate/finalize wiring, `reconcilePendingOutbox`, G01/V01/V02 APIs, and 6 integration tests | Root/web typecheck passed, production build passed, full suite 98 tests 0 failures |
